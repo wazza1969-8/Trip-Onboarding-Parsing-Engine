@@ -21,7 +21,9 @@ import os
 import sqlite3
 import tempfile
 import unittest
+import wave
 from datetime import date, datetime, timedelta
+from pathlib import Path
 from zoneinfo import ZoneInfo
 
 import backend
@@ -725,6 +727,90 @@ class HolidayThemeTests(unittest.TestCase):
         texts = self._markdown_texts(at)
         self.assertNotIn(self.HEADLINE, texts)
         self.assertNotIn(self.SNOW_MARKER, texts)
+
+
+@unittest.skipUnless(_APPTEST_AVAILABLE, "streamlit.testing.v1.AppTest not available")
+class HolidayMusicTests(unittest.TestCase):
+    """The landing screen's optional "🎄 Music" toggle and the
+    synthesized jingle_bells.wav it plays (app.py's HOLIDAY_MUSIC_ENABLED
+    and the toggle/st.audio wiring next to the holiday banner)."""
+
+    IN_WINDOW_DATE = date(2025, 12, 25)
+    OUT_OF_WINDOW_DATE = date(2025, 6, 15)
+    WAV_PATH = Path(__file__).resolve().parent / "assets" / "jingle_bells.wav"
+
+    def test_toggle_present_and_off_by_default_when_theme_active(self):
+        at = AppTest.from_file("app.py")
+        at.session_state["_test_today"] = self.IN_WINDOW_DATE
+        at.run(timeout=30)
+        self.assertFalse(at.exception)
+        toggle = next(t for t in at.toggle if t.key == "holiday_music_toggle")
+        self.assertFalse(toggle.value)
+
+    def test_no_audio_element_while_toggle_is_off(self):
+        at = AppTest.from_file("app.py")
+        at.session_state["_test_today"] = self.IN_WINDOW_DATE
+        at.run(timeout=30)
+        self.assertFalse(at.exception)
+        self.assertEqual(len(at.get("audio")), 0)
+
+    def test_audio_element_present_after_turning_toggle_on(self):
+        # AppTest has no dedicated `.audio` accessor (unlike .toggle,
+        # .button, etc.) -- st.audio shows up as an UnknownElement, so
+        # it's reached via at.get("audio") instead, same approach the
+        # Streamlit test suite itself uses for widgets without a typed
+        # wrapper. Its .proto still exposes loop/autoplay, so those are
+        # checked directly rather than just asserting presence.
+        at = AppTest.from_file("app.py")
+        at.session_state["_test_today"] = self.IN_WINDOW_DATE
+        at.run(timeout=30)
+        at.toggle(key="holiday_music_toggle").set_value(True).run(timeout=30)
+        self.assertFalse(at.exception)
+        audio_elements = at.get("audio")
+        self.assertEqual(len(audio_elements), 1)
+        self.assertTrue(audio_elements[0].proto.loop)
+        self.assertTrue(audio_elements[0].proto.autoplay)
+
+    def test_no_toggle_when_date_outside_window(self):
+        at = AppTest.from_file("app.py")
+        at.session_state["_test_today"] = self.OUT_OF_WINDOW_DATE
+        at.run(timeout=30)
+        self.assertFalse(at.exception)
+        self.assertEqual(len(at.toggle), 0)
+        self.assertEqual(len(at.get("audio")), 0)
+
+    def test_no_toggle_when_theme_disabled(self):
+        at = AppTest.from_file("app.py")
+        at.session_state["_test_holiday_enabled"] = False
+        at.session_state["_test_today"] = self.IN_WINDOW_DATE
+        at.run(timeout=30)
+        self.assertFalse(at.exception)
+        self.assertEqual(len(at.toggle), 0)
+        self.assertEqual(len(at.get("audio")), 0)
+
+    def test_no_toggle_when_music_disabled(self):
+        at = AppTest.from_file("app.py")
+        at.session_state["_test_holiday_music_enabled"] = False
+        at.session_state["_test_today"] = self.IN_WINDOW_DATE
+        at.run(timeout=30)
+        self.assertFalse(at.exception)
+        self.assertEqual(len(at.toggle), 0)
+        self.assertEqual(len(at.get("audio")), 0)
+        # The theme's own banner/snow are unaffected by disabling just
+        # the music half of the feature.
+        texts = " ".join(m.value for m in at.markdown)
+        self.assertIn("Happy Holidays", texts)
+
+    def test_wav_file_is_valid_and_within_spec(self):
+        self.assertTrue(self.WAV_PATH.is_file(), f"{self.WAV_PATH} does not exist")
+        with wave.open(str(self.WAV_PATH), "rb") as wav_file:
+            self.assertEqual(wav_file.getnchannels(), 1, "must be mono")
+            self.assertEqual(wav_file.getsampwidth(), 2, "must be 16-bit")
+            duration_seconds = wav_file.getnframes() / wav_file.getframerate()
+        self.assertGreaterEqual(duration_seconds, 25)
+        self.assertLessEqual(duration_seconds, 40)
+        size_bytes = self.WAV_PATH.stat().st_size
+        self.assertLess(size_bytes, 2 * 1024 * 1024)
 
 
 if __name__ == "__main__":

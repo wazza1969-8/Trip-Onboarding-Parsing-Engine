@@ -61,6 +61,7 @@ import os
 import random
 import time
 import uuid
+from pathlib import Path
 
 import streamlit as st
 
@@ -645,6 +646,16 @@ HOLIDAY_THEME_ENABLED = True
 HOLIDAY_THEME_START = (11, 28)
 HOLIDAY_THEME_END = (1, 2)
 
+# Optional, opt-in music-box "Jingle Bells" audio for the holiday
+# theme above -- a toggle next to the banner, OFF by default, never
+# autoplaying until a user turns it on themselves. Set to False to
+# remove the toggle entirely (the theme's banner/snow are unaffected).
+# The WAV itself is synthesized by tools/generate_jingle_bells.py --
+# see that script for the public-domain-composition/no-third-party-
+# audio note.
+HOLIDAY_MUSIC_ENABLED = True
+HOLIDAY_MUSIC_PATH = Path(__file__).parent / "assets" / "jingle_bells.wav"
+
 # Jeppesen ForeFlight brand: dark teal-to-navy gradient + logo, matching
 # the splash-screen colors provided. Base64-embedded so no separate
 # image asset needs to be uploaded alongside app.py. Also used as the
@@ -989,6 +1000,17 @@ def _holiday_theme_enabled() -> bool:
         if override is not None:
             return override
     return HOLIDAY_THEME_ENABLED
+
+
+def _holiday_music_enabled() -> bool:
+    """HOLIDAY_MUSIC_ENABLED, with the same test-only-override pattern
+    (st.session_state["_test_holiday_music_enabled"]) as
+    _holiday_theme_enabled() immediately above, for the same reason."""
+    if _RUNNING_UNDER_TEST:
+        override = st.session_state.get("_test_holiday_music_enabled")
+        if override is not None:
+            return override
+    return HOLIDAY_MUSIC_ENABLED
 
 
 def _is_in_holiday_window(today: datetime.date) -> bool:
@@ -2472,6 +2494,21 @@ if st.session_state["task"] is None:
             """,
             unsafe_allow_html=True,
         )
+        if _holiday_music_enabled():
+            _holiday_music_col = st.columns([2, 1, 2])[1]
+            with _holiday_music_col:
+                _holiday_music_on = st.toggle(
+                    "🎄 Music", key="holiday_music_toggle", value=False,
+                )
+            if _holiday_music_on:
+                # Visible player controls stay on screen (no custom
+                # CSS hides them) so the user can pause or change the
+                # volume themselves -- autoplay/loop only start the
+                # music, they never take away the normal controls.
+                st.audio(
+                    str(HOLIDAY_MUSIC_PATH), format="audio/wav",
+                    loop=True, autoplay=True,
+                )
         st.markdown(_holiday_snow_markup(), unsafe_allow_html=True)
     # Scoped to this screen only via the "landing_tiles" container key below
     # (-> a .st-key-landing_tiles class on its wrapper), so it can't affect
