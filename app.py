@@ -53,10 +53,12 @@ Deploying for a few users
     to survive indefinitely.
 """
 
+import datetime
 import hmac
 import io
 import json
 import os
+import random
 import time
 import uuid
 
@@ -633,6 +635,16 @@ TASK_DESCRIPTIONS = {
 DISABLED_TASKS = {"Flight Planning Parsing"}
 DISABLED_BANNER_TEXT = "Getting It Done"
 
+# Seasonal landing-screen theme (a headline banner + CSS-only falling
+# snow) -- see _holiday_theme_is_active() below for the on/off logic.
+# HOLIDAY_THEME_ENABLED is the master switch; HOLIDAY_THEME_START/_END
+# are (month, day) tuples marking the window it's shown in (inclusive),
+# which wraps the new year since START > END.
+HOLIDAY_THEME_HEADLINE = "Happy Holidays"
+HOLIDAY_THEME_ENABLED = True
+HOLIDAY_THEME_START = (11, 28)
+HOLIDAY_THEME_END = (1, 2)
+
 # Jeppesen ForeFlight brand: dark teal-to-navy gradient + logo, matching
 # the splash-screen colors provided. Base64-embedded so no separate
 # image asset needs to be uploaded alongside app.py. Also used as the
@@ -951,6 +963,145 @@ def _cache_clock() -> float:
         if override is not None:
             return override
     return time.monotonic()
+
+
+def _holiday_today() -> datetime.date:
+    """Real datetime.date.today(), except under the test harness, where
+    a test can override it via st.session_state["_test_today"] (same
+    test-only-override pattern as _test_clock immediately above)."""
+    if _RUNNING_UNDER_TEST:
+        override = st.session_state.get("_test_today")
+        if override is not None:
+            return override
+    return datetime.date.today()
+
+
+def _holiday_theme_enabled() -> bool:
+    """HOLIDAY_THEME_ENABLED, except under the test harness, where a
+    test can force it via st.session_state["_test_holiday_enabled"].
+    app.py is run as a script by AppTest, not imported as a module
+    (unlike documents_ui.py), so there is no module object a test could
+    mock.patch.object() the way documents_ui's own constants are
+    patched -- this is the same test-only-override pattern used for
+    that reason throughout this file (_test_actor_email, _test_clock)."""
+    if _RUNNING_UNDER_TEST:
+        override = st.session_state.get("_test_holiday_enabled")
+        if override is not None:
+            return override
+    return HOLIDAY_THEME_ENABLED
+
+
+def _is_in_holiday_window(today: datetime.date) -> bool:
+    """True when today's (month, day) falls within
+    HOLIDAY_THEME_START..HOLIDAY_THEME_END, inclusive. The window wraps
+    the new year (HOLIDAY_THEME_START=(11, 28) > HOLIDAY_THEME_END=(1, 2)):
+    when START > END this means "on/after START OR on/before END",
+    rather than the (empty) range strictly between them. Takes `today`
+    as a parameter -- rather than reaching for _holiday_today() itself
+    -- so it can be tested directly with any date.
+    """
+    today_md = (today.month, today.day)
+    if HOLIDAY_THEME_START <= HOLIDAY_THEME_END:
+        return HOLIDAY_THEME_START <= today_md <= HOLIDAY_THEME_END
+    return today_md >= HOLIDAY_THEME_START or today_md <= HOLIDAY_THEME_END
+
+
+def _holiday_theme_is_active() -> bool:
+    """The landing screen's actual switch: the master switch and
+    today's date both have to agree."""
+    return _holiday_theme_enabled() and _is_in_holiday_window(_holiday_today())
+
+
+def _holiday_snow_markup() -> str:
+    """A CSS-only falling-snow overlay for the landing screen: a
+    position: fixed, pointer-events: none layer (so it can never
+    intercept a click meant for a tile or button, independent of
+    stacking order) at a low z-index -- see the CSS comment on
+    .holiday-snow-layer below for why that's 0 and not negative --
+    holding 50 flakes. Each flake gets its own randomized
+    left offset / size / fall speed / drift via inline style, generated
+    from a seeded local random.Random -- not the shared `random` module
+    state, so this can't perturb anything else in the app that also
+    uses `random` -- so the layout is also stable across reruns rather
+    than reshuffling on every click. No JavaScript and no external
+    assets: the "flakes" are just a unicode snowflake character, and
+    the fall/drift motion is pure CSS @keyframes. Disabled entirely
+    under `prefers-reduced-motion: reduce`.
+    """
+    rng = random.Random(20251225)
+    drift_classes = ("holiday-drift-a", "holiday-drift-b", "holiday-drift-c")
+    flakes = []
+    for i in range(50):
+        left = rng.uniform(0, 100)
+        size = rng.uniform(10, 22)
+        fall_duration = rng.uniform(8, 18)
+        drift_duration = rng.uniform(3, 7)
+        delay = rng.uniform(-18, 0)
+        opacity = rng.uniform(0.45, 0.95)
+        flakes.append(
+            '<span class="holiday-snowflake {drift_cls}" style="'
+            'left:{left:.2f}%; font-size:{size:.1f}px; opacity:{opacity:.2f}; '
+            'animation-duration:{fall_duration:.2f}s,{drift_duration:.2f}s; '
+            'animation-delay:{delay:.2f}s,{delay:.2f}s;">❄</span>'.format(
+                drift_cls=drift_classes[i % len(drift_classes)],
+                left=left, size=size, opacity=opacity,
+                fall_duration=fall_duration, drift_duration=drift_duration,
+                delay=delay,
+            )
+        )
+    flakes_html = "".join(flakes)
+    return f"""
+    <style>
+    .holiday-snow-layer {{
+        position: fixed;
+        top: 0; left: 0; width: 100%; height: 100%;
+        pointer-events: none;
+        /* 0, not a negative value: Streamlit's own background panels
+           (stMain/stMainBlockContainer) are plain non-positioned block
+           content, which paints ABOVE anything at a negative z-index
+           in the root stacking context -- a negative z-index here
+           would put the snow fully behind the entire app, including
+           the plain dark background, making every flake invisible.
+           z-index: 0 keeps this layer low (same stacking tier as any
+           other unpositioned-z-index element, so it still renders
+           behind the DOM-later tile cards) while actually painting
+           over the background panels so the snow is visible at all. */
+        z-index: 0;
+        overflow: hidden;
+    }}
+    .holiday-snowflake {{
+        position: absolute;
+        top: -5%;
+        color: #f4fbff;
+        text-shadow: 0 0 4px rgba(244, 251, 255, 0.5);
+        animation-name: holiday-snow-fall, holiday-drift-a;
+        animation-timing-function: linear, ease-in-out;
+        animation-iteration-count: infinite, infinite;
+    }}
+    .holiday-snowflake.holiday-drift-b {{ animation-name: holiday-snow-fall, holiday-drift-b; }}
+    .holiday-snowflake.holiday-drift-c {{ animation-name: holiday-snow-fall, holiday-drift-c; }}
+    @keyframes holiday-snow-fall {{
+        0%   {{ top: -5%; }}
+        100% {{ top: 110%; }}
+    }}
+    @keyframes holiday-drift-a {{
+        0%, 100% {{ transform: translateX(-15px); }}
+        50%      {{ transform: translateX(15px); }}
+    }}
+    @keyframes holiday-drift-b {{
+        0%, 100% {{ transform: translateX(-30px); }}
+        50%      {{ transform: translateX(30px); }}
+    }}
+    @keyframes holiday-drift-c {{
+        0%, 100% {{ transform: translateX(-8px); }}
+        50%      {{ transform: translateX(8px); }}
+    }}
+    @media (prefers-reduced-motion: reduce) {{
+        .holiday-snow-layer {{ display: none; }}
+    }}
+    </style>
+    <div class="holiday-snow-layer">{flakes_html}</div>
+    """
 
 
 def _can_see_document_repository(actor_email: str | None) -> bool:
@@ -2310,6 +2461,18 @@ TILES = TASKS + ["Document Repository"] if _show_document_repository_tile else T
 # ---------------------------------------------------------------------------
 if st.session_state["task"] is None:
     st.subheader("What would you like to do?")
+    if _holiday_theme_is_active():
+        st.markdown(
+            f"""
+            <div style="text-align:center; font-size:1.4rem; font-weight:700;
+                        color:#eaf6fa; letter-spacing:0.5px; margin:4px 0 14px 0;
+                        text-shadow:0 1px 6px rgba(0,0,0,0.45);">
+                ❄️ {HOLIDAY_THEME_HEADLINE} ❄️
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
+        st.markdown(_holiday_snow_markup(), unsafe_allow_html=True)
     # Scoped to this screen only via the "landing_tiles" container key below
     # (-> a .st-key-landing_tiles class on its wrapper), so it can't affect
     # st.columns()/st.container(border=True) anywhere else in the app.

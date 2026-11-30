@@ -622,5 +622,110 @@ class DisabledTaskTests(unittest.TestCase):
         self.assertTrue(any(h.value == "What would you like to do?" for h in at.subheader))
 
 
+@unittest.skipUnless(_APPTEST_AVAILABLE, "streamlit.testing.v1.AppTest not available")
+class HolidayThemeTests(unittest.TestCase):
+    """The landing screen's seasonal "Happy Holidays" banner + CSS
+    snow (app.py's HOLIDAY_THEME_* constants and _holiday_theme_is_active()).
+    Every test here pins st.session_state["_test_today"] explicitly --
+    never relying on the real wall-clock date -- so these pass whether
+    they're run in December or in June."""
+
+    HEADLINE = "Happy Holidays"
+    SNOW_MARKER = "holiday-snow-layer"
+    IN_WINDOW_DATE = date(2025, 12, 25)
+    OUT_OF_WINDOW_DATE = date(2025, 6, 15)
+
+    @staticmethod
+    def _markdown_texts(at):
+        return " ".join(m.value for m in at.markdown)
+
+    def test_headline_and_snow_appear_when_active(self):
+        at = AppTest.from_file("app.py")
+        at.session_state["_test_today"] = self.IN_WINDOW_DATE
+        at.run(timeout=30)
+        self.assertFalse(at.exception)
+        texts = self._markdown_texts(at)
+        self.assertIn(self.HEADLINE, texts)
+        self.assertIn(self.SNOW_MARKER, texts)
+
+    def test_absent_when_disabled_even_inside_window(self):
+        at = AppTest.from_file("app.py")
+        at.session_state["_test_holiday_enabled"] = False
+        at.session_state["_test_today"] = self.IN_WINDOW_DATE
+        at.run(timeout=30)
+        self.assertFalse(at.exception)
+        texts = self._markdown_texts(at)
+        self.assertNotIn(self.HEADLINE, texts)
+        self.assertNotIn(self.SNOW_MARKER, texts)
+
+    def test_absent_outside_window_even_when_enabled(self):
+        at = AppTest.from_file("app.py")
+        at.session_state["_test_holiday_enabled"] = True
+        at.session_state["_test_today"] = self.OUT_OF_WINDOW_DATE
+        at.run(timeout=30)
+        self.assertFalse(at.exception)
+        texts = self._markdown_texts(at)
+        self.assertNotIn(self.HEADLINE, texts)
+        self.assertNotIn(self.SNOW_MARKER, texts)
+
+    def test_window_wraps_the_new_year(self):
+        # HOLIDAY_THEME_START = (11, 28), HOLIDAY_THEME_END = (1, 2) --
+        # the window spans the new year, so "in window" is "on/after
+        # Nov 28 OR on/before Jan 2", not a plain START<=today<=END range.
+        cases = [
+            (date(2025, 12, 25), True),   # well inside, pre-new-year side
+            (date(2026, 1, 1), True),     # well inside, post-new-year side
+            (date(2026, 1, 2), True),     # end boundary, inclusive
+            (date(2026, 1, 3), False),    # one day past the end boundary
+            (date(2025, 11, 27), False),  # one day before the start boundary
+            (date(2025, 11, 28), True),   # start boundary, inclusive
+        ]
+        for today, expected_active in cases:
+            with self.subTest(today=today):
+                at = AppTest.from_file("app.py")
+                at.session_state["_test_holiday_enabled"] = True
+                at.session_state["_test_today"] = today
+                at.run(timeout=30)
+                self.assertFalse(at.exception)
+                texts = self._markdown_texts(at)
+                if expected_active:
+                    self.assertIn(self.HEADLINE, texts)
+                    self.assertIn(self.SNOW_MARKER, texts)
+                else:
+                    self.assertNotIn(self.HEADLINE, texts)
+                    self.assertNotIn(self.SNOW_MARKER, texts)
+
+    def test_does_not_change_tiles_or_on_hold_banner(self):
+        # The theme must layer on top of the existing landing screen,
+        # not change it: all three tiles, their Select buttons, and
+        # the Flight Planning Parsing "on hold" banner must all still
+        # be exactly as they are when the theme is inactive.
+        at = AppTest.from_file("app.py")
+        at.session_state["_test_today"] = self.IN_WINDOW_DATE
+        at.run(timeout=30)
+        self.assertFalse(at.exception)
+        texts = self._markdown_texts(at)
+        self.assertIn("Getting It Done", texts)
+        self.assertIn("Flight Planning Parsing", texts)
+        select_keys = sorted(b.key for b in at.button if b.key and b.key.startswith("select_"))
+        self.assertEqual(
+            select_keys,
+            sorted(["select_Trip Preference Parsing", "select_Flight Planning Parsing", "select_Weekly Report"]),
+        )
+        disabled_btn = next(b for b in at.button if b.key == "select_Flight Planning Parsing")
+        self.assertTrue(disabled_btn.disabled)
+
+    def test_does_not_appear_on_a_task_screen(self):
+        at = AppTest.from_file("app.py")
+        at.session_state["_test_today"] = self.IN_WINDOW_DATE
+        at.run(timeout=30)
+        at.button(key="select_Weekly Report").click().run(timeout=30)
+        self.assertFalse(at.exception)
+        self.assertEqual(at.session_state["task"], "Weekly Report")
+        texts = self._markdown_texts(at)
+        self.assertNotIn(self.HEADLINE, texts)
+        self.assertNotIn(self.SNOW_MARKER, texts)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
