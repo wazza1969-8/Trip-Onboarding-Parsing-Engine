@@ -53,6 +53,7 @@ Deploying for a few users
     to survive indefinitely.
 """
 
+import base64
 import datetime
 import hmac
 import io
@@ -646,15 +647,17 @@ HOLIDAY_THEME_ENABLED = True
 HOLIDAY_THEME_START = (11, 28)
 HOLIDAY_THEME_END = (1, 2)
 
-# Optional, opt-in music-box "Jingle Bells" audio for the holiday
-# theme above -- a toggle next to the banner, OFF by default, never
-# autoplaying until a user turns it on themselves. Set to False to
-# remove the toggle entirely (the theme's banner/snow are unaffected).
-# The WAV itself is synthesized by tools/generate_jingle_bells.py --
-# see that script for the public-domain-composition/no-third-party-
-# audio note.
+# Optional, opt-in "Jingle Bells" audio for the holiday theme above --
+# a small custom play/pause button next to the banner (see
+# _render_holiday_music_button() below), ON by default (tries to
+# autoplay, falling back to starting on the page's first click/
+# touch/keypress if the browser blocks that, same as the button's own
+# default state once it does). Set to False to remove the button
+# entirely (the theme's banner/snow are unaffected). The WAV itself is
+# synthesized by tools/generate_jingle_bells.py -- see that script for
+# the public-domain-composition/no-third-party-audio note.
 HOLIDAY_MUSIC_ENABLED = True
-HOLIDAY_MUSIC_PATH = Path(__file__).parent / "assets" / "jingle_bells.wav"
+HOLIDAY_MUSIC_PATH = Path(__file__).parent / "assets" / "jingle_bells_v2.wav"
 
 # Jeppesen ForeFlight brand: dark teal-to-navy gradient + logo, matching
 # the splash-screen colors provided. Base64-embedded so no separate
@@ -1123,6 +1126,143 @@ def _holiday_snow_markup() -> str:
     }}
     </style>
     <div class="holiday-snow-layer">{flakes_html}</div>
+    """
+
+
+@st.cache_resource(show_spinner=False)
+def _holiday_music_audio_data_uri() -> str:
+    """Base64 data: URI for HOLIDAY_MUSIC_PATH, computed once per
+    process (not re-read from disk on every rerun) via
+    st.cache_resource. WAV, not MP3: no audio encoder (ffmpeg or
+    otherwise) is available in this environment -- see
+    tools/generate_jingle_bells.py, which already keeps the WAV itself
+    under the size limit this feature needs.
+    """
+    audio_bytes = HOLIDAY_MUSIC_PATH.read_bytes()
+    encoded = base64.b64encode(audio_bytes).decode("ascii")
+    return f"data:audio/wav;base64,{encoded}"
+
+
+def _holiday_music_component_html(audio_data_uri: str) -> str:
+    """The landing screen's play/pause button: a hidden <audio> element
+    (no native `controls`) plus one styled button, rendered via
+    st.components.v1.html so the autoplay-with-fallback logic can run
+    as real JavaScript -- no Streamlit widget has a "try to autoplay,
+    retry on the page's first click" primitive.
+
+    st.components.v1.html renders this HTML via an iframe's `srcdoc`,
+    which keeps the iframe same-origin with the main page -- confirmed
+    both by Streamlit's own documented behavior for this function
+    ("...same-origin access to the Streamlit app") and empirically: this
+    repo's show_login_splash_once() (above) already reaches
+    window.parent.document from exactly this kind of component. That is
+    what makes window.parent.document a valid, working target for the
+    first-interaction fallback listeners below, not an assumption.
+    """
+    return f"""
+    <style>
+      html, body {{ background: transparent; margin: 0; padding: 0; }}
+      #holiday-music-wrap {{
+        display: flex; justify-content: center; align-items: center;
+        height: 100%;
+      }}
+      #holiday-music-btn {{
+        background: linear-gradient(135deg, #2f7688, #1b4a5c);
+        color: #ffffff;
+        border: 1px solid rgba(255,255,255,0.25);
+        border-radius: 8px;
+        font-weight: 600;
+        font-size: 0.9rem;
+        padding: 8px 18px;
+        cursor: pointer;
+        transition: background 0.15s ease, border-color 0.15s ease;
+      }}
+      #holiday-music-btn:hover {{
+        border-color: #ffffff;
+        background: linear-gradient(135deg, #368399, #204f63);
+      }}
+    </style>
+    <div id="holiday-music-wrap">
+      <audio id="holiday-music-audio" loop preload="auto" src="{audio_data_uri}"></audio>
+      <button id="holiday-music-btn" type="button">\U0001F384 Play music</button>
+    </div>
+    <script>
+    (function() {{
+      var audio = document.getElementById('holiday-music-audio');
+      var button = document.getElementById('holiday-music-btn');
+      audio.volume = 0.5;
+
+      try {{
+        var parentFont = window.parent.getComputedStyle(window.parent.document.body).fontFamily;
+        if (parentFont) {{ button.style.fontFamily = parentFont; }}
+      }} catch (e) {{ /* cross-origin or unavailable -- fall through to the stack below */ }}
+      if (!button.style.fontFamily) {{
+        button.style.fontFamily =
+          '"Source Sans Pro", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif';
+      }}
+
+      var pendingTarget = null;
+      var pendingHandler = null;
+      var userPaused = false;
+
+      function setLabel(playing) {{
+        button.textContent = playing ? '\\u23F8 Pause music' : '\U0001F384 Play music';
+      }}
+
+      function removePendingListener() {{
+        if (pendingTarget && pendingHandler) {{
+          ['click', 'touchstart', 'keydown'].forEach(function(evt) {{
+            pendingTarget.removeEventListener(evt, pendingHandler, true);
+          }});
+        }}
+        pendingTarget = null;
+        pendingHandler = null;
+      }}
+
+      function registerFirstInteractionFallback() {{
+        try {{
+          pendingTarget = window.parent.document;
+        }} catch (e) {{
+          pendingTarget = document;
+        }}
+        pendingHandler = function() {{
+          if (userPaused) {{ return; }}
+          audio.play().then(function() {{ setLabel(true); }}).catch(function() {{
+            /* still blocked -- leave the listener in place for the next try */
+          }});
+          removePendingListener();
+        }};
+        ['click', 'touchstart', 'keydown'].forEach(function(evt) {{
+          pendingTarget.addEventListener(evt, pendingHandler, true);
+        }});
+      }}
+
+      // Script-driven autoplay attempt -- no HTML `autoplay` attribute
+      // is used. Browsers commonly reject this until the user has
+      // interacted with the page at all; that rejection is expected and
+      // handled quietly, not surfaced as an error.
+      audio.play().then(function() {{
+        setLabel(true);
+      }}).catch(function() {{
+        setLabel(false);
+        registerFirstInteractionFallback();
+      }});
+
+      button.addEventListener('click', function() {{
+        if (audio.paused) {{
+          userPaused = false;
+          audio.play().then(function() {{ setLabel(true); }}).catch(function() {{}});
+          removePendingListener();
+        }} else {{
+          audio.pause();
+          setLabel(false);
+          // Final for this page session: no further auto-start.
+          userPaused = true;
+          removePendingListener();
+        }}
+      }});
+    }})();
+    </script>
     """
 
 
@@ -2495,19 +2635,12 @@ if st.session_state["task"] is None:
             unsafe_allow_html=True,
         )
         if _holiday_music_enabled():
-            _holiday_music_col = st.columns([2, 1, 2])[1]
-            with _holiday_music_col:
-                _holiday_music_on = st.toggle(
-                    "🎄 Music", key="holiday_music_toggle", value=False,
-                )
-            if _holiday_music_on:
-                # Visible player controls stay on screen (no custom
-                # CSS hides them) so the user can pause or change the
-                # volume themselves -- autoplay/loop only start the
-                # music, they never take away the normal controls.
-                st.audio(
-                    str(HOLIDAY_MUSIC_PATH), format="audio/wav",
-                    loop=True, autoplay=True,
+            import streamlit.components.v1 as components
+            _holiday_music_btn_col = st.columns([2, 1, 2])[1]
+            with _holiday_music_btn_col:
+                components.html(
+                    _holiday_music_component_html(_holiday_music_audio_data_uri()),
+                    height=48,
                 )
         st.markdown(_holiday_snow_markup(), unsafe_allow_html=True)
     # Scoped to this screen only via the "landing_tiles" container key below

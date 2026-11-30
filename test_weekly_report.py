@@ -18,6 +18,7 @@ test rather than relying on the real clock, so they're deterministic
 regardless of when they're run.
 """
 import os
+import re
 import sqlite3
 import tempfile
 import unittest
@@ -731,86 +732,114 @@ class HolidayThemeTests(unittest.TestCase):
 
 @unittest.skipUnless(_APPTEST_AVAILABLE, "streamlit.testing.v1.AppTest not available")
 class HolidayMusicTests(unittest.TestCase):
-    """The landing screen's optional "🎄 Music" toggle and the
-    synthesized jingle_bells.wav it plays (app.py's HOLIDAY_MUSIC_ENABLED
-    and the toggle/st.audio wiring next to the holiday banner)."""
+    """The landing screen's "play/pause music" custom component (app.py's
+    HOLIDAY_MUSIC_ENABLED, _holiday_music_component_html(), and the
+    st.components.v1.html iframe next to the holiday banner).
+
+    AppTest cannot execute the component's own JavaScript (play/pause,
+    the autoplay attempt, the first-interaction fallback) -- there is no
+    real browser behind it. What IS checked here, directly against the
+    rendered srcdoc HTML string AppTest exposes for the iframe element
+    (via at.get("iframe")[0].proto.srcdoc), is everything about *what
+    got sent to the browser*: the button's two label strings, the
+    hidden <audio> tag's attributes (no `controls`, `loop` present, a
+    `data:` URI `src`), the complete absence of an `autoplay` attribute
+    anywhere, and that the script text itself contains both the
+    load-time play() attempt and the first-interaction fallback
+    registration. The real, live autoplay/click behavior in an actual
+    browser is covered separately by a manual Playwright check (see the
+    report for this task), not by this suite.
+    """
 
     IN_WINDOW_DATE = date(2025, 12, 25)
     OUT_OF_WINDOW_DATE = date(2025, 6, 15)
-    WAV_PATH = Path(__file__).resolve().parent / "assets" / "jingle_bells.wav"
+    WAV_PATH = Path(__file__).resolve().parent / "assets" / "jingle_bells_v2.wav"
 
-    def test_toggle_present_and_off_by_default_when_theme_active(self):
+    @staticmethod
+    def _iframe_srcdoc(at):
+        iframes = at.get("iframe")
+        return iframes[0].proto.srcdoc if iframes else None
+
+    @staticmethod
+    def _audio_tag(srcdoc):
+        match = re.search(r"<audio[^>]*>", srcdoc)
+        return match.group(0) if match else None
+
+    def test_no_toggle_and_no_native_audio_element(self):
         at = AppTest.from_file("app.py")
         at.session_state["_test_today"] = self.IN_WINDOW_DATE
-        at.run(timeout=30)
-        self.assertFalse(at.exception)
-        toggle = next(t for t in at.toggle if t.key == "holiday_music_toggle")
-        self.assertFalse(toggle.value)
-
-    def test_no_audio_element_while_toggle_is_off(self):
-        at = AppTest.from_file("app.py")
-        at.session_state["_test_today"] = self.IN_WINDOW_DATE
-        at.run(timeout=30)
-        self.assertFalse(at.exception)
-        self.assertEqual(len(at.get("audio")), 0)
-
-    def test_audio_element_present_after_turning_toggle_on(self):
-        # AppTest has no dedicated `.audio` accessor (unlike .toggle,
-        # .button, etc.) -- st.audio shows up as an UnknownElement, so
-        # it's reached via at.get("audio") instead, same approach the
-        # Streamlit test suite itself uses for widgets without a typed
-        # wrapper. Its .proto still exposes loop/autoplay, so those are
-        # checked directly rather than just asserting presence.
-        at = AppTest.from_file("app.py")
-        at.session_state["_test_today"] = self.IN_WINDOW_DATE
-        at.run(timeout=30)
-        at.toggle(key="holiday_music_toggle").set_value(True).run(timeout=30)
-        self.assertFalse(at.exception)
-        audio_elements = at.get("audio")
-        self.assertEqual(len(audio_elements), 1)
-        self.assertTrue(audio_elements[0].proto.loop)
-        self.assertTrue(audio_elements[0].proto.autoplay)
-
-    def test_no_toggle_when_date_outside_window(self):
-        at = AppTest.from_file("app.py")
-        at.session_state["_test_today"] = self.OUT_OF_WINDOW_DATE
         at.run(timeout=30)
         self.assertFalse(at.exception)
         self.assertEqual(len(at.toggle), 0)
         self.assertEqual(len(at.get("audio")), 0)
 
-    def test_no_toggle_when_theme_disabled(self):
+    def test_component_present_with_button_and_hidden_audio_when_active(self):
+        at = AppTest.from_file("app.py")
+        at.session_state["_test_today"] = self.IN_WINDOW_DATE
+        at.run(timeout=30)
+        self.assertFalse(at.exception)
+        srcdoc = self._iframe_srcdoc(at)
+        self.assertIsNotNone(srcdoc, "no iframe component rendered")
+        self.assertIn("Play music", srcdoc)
+        audio_tag = self._audio_tag(srcdoc)
+        self.assertIsNotNone(audio_tag, "no <audio> element in the component HTML")
+        self.assertNotIn("controls", audio_tag)
+        self.assertIn("loop", audio_tag)
+        self.assertIn('src="data:audio/wav;base64,', audio_tag)
+
+    def test_component_absent_when_date_outside_window(self):
+        at = AppTest.from_file("app.py")
+        at.session_state["_test_today"] = self.OUT_OF_WINDOW_DATE
+        at.run(timeout=30)
+        self.assertFalse(at.exception)
+        self.assertIsNone(self._iframe_srcdoc(at))
+
+    def test_component_absent_when_theme_disabled(self):
         at = AppTest.from_file("app.py")
         at.session_state["_test_holiday_enabled"] = False
         at.session_state["_test_today"] = self.IN_WINDOW_DATE
         at.run(timeout=30)
         self.assertFalse(at.exception)
-        self.assertEqual(len(at.toggle), 0)
-        self.assertEqual(len(at.get("audio")), 0)
+        self.assertIsNone(self._iframe_srcdoc(at))
 
-    def test_no_toggle_when_music_disabled(self):
+    def test_component_absent_when_music_disabled(self):
         at = AppTest.from_file("app.py")
         at.session_state["_test_holiday_music_enabled"] = False
         at.session_state["_test_today"] = self.IN_WINDOW_DATE
         at.run(timeout=30)
         self.assertFalse(at.exception)
-        self.assertEqual(len(at.toggle), 0)
-        self.assertEqual(len(at.get("audio")), 0)
+        self.assertIsNone(self._iframe_srcdoc(at))
         # The theme's own banner/snow are unaffected by disabling just
         # the music half of the feature.
         texts = " ".join(m.value for m in at.markdown)
         self.assertIn("Happy Holidays", texts)
+
+    def test_no_autoplay_attribute_and_script_has_play_and_fallback(self):
+        at = AppTest.from_file("app.py")
+        at.session_state["_test_today"] = self.IN_WINDOW_DATE
+        at.run(timeout=30)
+        self.assertFalse(at.exception)
+        srcdoc = self._iframe_srcdoc(at)
+        # Precisely the HTML *attribute* -- not a blind substring check
+        # of the whole document, which would also match the word
+        # "autoplay" inside this script's own explanatory comments.
+        for tag in re.findall(r"<[a-zA-Z][^>]*>", srcdoc):
+            self.assertNotIn("autoplay", tag, f"autoplay attribute found on {tag!r}")
+        self.assertIn("audio.play()", srcdoc)
+        self.assertIn("registerFirstInteractionFallback", srcdoc)
+        self.assertIn("addEventListener", srcdoc)
 
     def test_wav_file_is_valid_and_within_spec(self):
         self.assertTrue(self.WAV_PATH.is_file(), f"{self.WAV_PATH} does not exist")
         with wave.open(str(self.WAV_PATH), "rb") as wav_file:
             self.assertEqual(wav_file.getnchannels(), 1, "must be mono")
             self.assertEqual(wav_file.getsampwidth(), 2, "must be 16-bit")
+            self.assertEqual(wav_file.getframerate(), 32000, "must be 32000 Hz")
             duration_seconds = wav_file.getnframes() / wav_file.getframerate()
-        self.assertGreaterEqual(duration_seconds, 25)
-        self.assertLessEqual(duration_seconds, 40)
+        self.assertGreaterEqual(duration_seconds, 30)
+        self.assertLessEqual(duration_seconds, 45)
         size_bytes = self.WAV_PATH.stat().st_size
-        self.assertLess(size_bytes, 2 * 1024 * 1024)
+        self.assertLess(size_bytes, 3 * 1024 * 1024)
 
 
 if __name__ == "__main__":
