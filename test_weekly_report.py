@@ -17,9 +17,12 @@ All backend tests pass an explicit `now`/`tz` into the functions under
 test rather than relying on the real clock, so they're deterministic
 regardless of when they're run.
 """
+import cmath
+import math
 import os
 import re
 import sqlite3
+import struct
 import tempfile
 import unittest
 import wave
@@ -28,6 +31,7 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 import backend
+import tools.generate_jingle_bells as jingle_bells
 
 TZ = ZoneInfo("America/Denver")
 
@@ -730,6 +734,139 @@ class HolidayThemeTests(unittest.TestCase):
         self.assertNotIn(self.SNOW_MARKER, texts)
 
 
+# ---------------------------------------------------------------------------
+# Pure-Python FFT + spectral-peak helpers for HolidayMusicTests' self-check
+# below (no numpy -- see tools/generate_jingle_bells.py's own module
+# docstring for why). These analyze the *actual rendered audio* coming out
+# of tools.generate_jingle_bells's synthesis functions; nothing here reads
+# amplitude/frequency values out of that module's source and calls it
+# "verified" -- every number asserted on below is measured from a waveform.
+# ---------------------------------------------------------------------------
+def _next_pow2(n):
+    p = 1
+    while p < n:
+        p <<= 1
+    return p
+
+
+def _fft(a):
+    """Iterative radix-2 Cooley-Tukey FFT. len(a) must be a power of 2."""
+    n = len(a)
+    a = list(a)
+    j = 0
+    for i in range(1, n):
+        bit = n >> 1
+        while j & bit:
+            j ^= bit
+            bit >>= 1
+        j |= bit
+        if i < j:
+            a[i], a[j] = a[j], a[i]
+    length = 2
+    while length <= n:
+        wlen = cmath.exp(-2j * math.pi / length)
+        half = length // 2
+        for start in range(0, n, length):
+            w = 1 + 0j
+            for k in range(half):
+                u = a[start + k]
+                v = a[start + k + half] * w
+                a[start + k] = u + v
+                a[start + k + half] = u - v
+                w *= wlen
+        length <<= 1
+    return a
+
+
+def _hann_window(n):
+    if n <= 1:
+        return [1.0] * n
+    return [0.5 - 0.5 * math.cos(2 * math.pi * i / (n - 1)) for i in range(n)]
+
+
+def _magnitude_spectrum(samples, sample_rate, fft_size):
+    """Hann-windowed, zero-padded magnitude spectrum. Zero-padding past
+    the real sample count doesn't add information, but it does let
+    _refine_peak() below interpolate a peak's true frequency far more
+    precisely than the raw bin spacing -- needed here to tell a
+    perfectly-in-tune note from one that's a few cents off."""
+    n = len(samples)
+    windowed = [s * w for s, w in zip(samples, _hann_window(n))]
+    padded = windowed + [0.0] * (fft_size - n)
+    spectrum = _fft(padded)
+    mags = [abs(c) for c in spectrum[: fft_size // 2]]
+    freqs = [k * sample_rate / fft_size for k in range(fft_size // 2)]
+    return freqs, mags
+
+
+def _refine_peak(freqs, mags, k):
+    """Quadratic interpolation of the log-magnitude spectrum around
+    bin k -- standard sub-bin peak-frequency estimation for an
+    isolated sinusoid under a Hann window."""
+    if k <= 0 or k >= len(mags) - 1 or mags[k] <= 0:
+        return freqs[k], mags[k]
+    a = math.log(mags[k - 1] + 1e-20)
+    b = math.log(mags[k] + 1e-20)
+    c = math.log(mags[k + 1] + 1e-20)
+    denom = a - 2 * b + c
+    p = 0.5 * (a - c) / denom if denom != 0 else 0.0
+    bin_width = freqs[1] - freqs[0]
+    return freqs[k] + p * bin_width, math.exp(b - 0.25 * (a - c) * p)
+
+
+def _strongest_peak(freqs, mags, f_lo, f_hi):
+    best = None
+    for k in range(1, len(mags) - 1):
+        if not (f_lo <= freqs[k] <= f_hi):
+            continue
+        if mags[k] >= mags[k - 1] and mags[k] >= mags[k + 1]:
+            if best is None or mags[k] > best[1]:
+                best = (k, mags[k])
+    if best is None:
+        return None
+    return _refine_peak(freqs, mags, best[0])
+
+
+def _peaks_above(freqs, mags, f_lo, f_hi, threshold):
+    peaks = []
+    for k in range(1, len(mags) - 1):
+        if not (f_lo <= freqs[k] <= f_hi):
+            continue
+        if mags[k] < threshold:
+            continue
+        if mags[k] >= mags[k - 1] and mags[k] >= mags[k + 1]:
+            peaks.append(_refine_peak(freqs, mags, k))
+    return peaks
+
+
+def _cents(f1, f2):
+    return 1200.0 * math.log2(f1 / f2)
+
+
+def _spectral_flatness(samples, sample_rate):
+    """Geometric mean / arithmetic mean of the power spectrum -- 1.0 for
+    perfectly flat (white-noise-like) spectra, close to 0 for a signal
+    dominated by one or a few narrow tonal peaks."""
+    fft_size = _next_pow2(len(samples))
+    _freqs, mags = _magnitude_spectrum(samples, sample_rate, fft_size)
+    power = [m * m + 1e-12 for m in mags[1:]]  # skip the DC bin
+    geo_mean = math.exp(sum(math.log(p) for p in power) / len(power))
+    arith_mean = sum(power) / len(power)
+    return geo_mean / arith_mean
+
+
+JINGLE_BELLS_ANALYSIS_FFT_SIZE = 16384
+JINGLE_BELLS_ANALYSIS_SKIP_SECONDS = 0.01
+JINGLE_BELLS_ANALYSIS_WINDOW_SECONDS = 0.08
+JINGLE_BELLS_BASS_WINDOW_SECONDS = 0.15
+
+
+def _extract(buffer, start_seconds, window_seconds, sample_rate):
+    start = round(start_seconds * sample_rate)
+    length = round(window_seconds * sample_rate)
+    return buffer[start:start + length]
+
+
 @unittest.skipUnless(_APPTEST_AVAILABLE, "streamlit.testing.v1.AppTest not available")
 class HolidayMusicTests(unittest.TestCase):
     """The landing screen's "play/pause music" custom component (app.py's
@@ -753,7 +890,23 @@ class HolidayMusicTests(unittest.TestCase):
 
     IN_WINDOW_DATE = date(2025, 12, 25)
     OUT_OF_WINDOW_DATE = date(2025, 6, 15)
-    WAV_PATH = Path(__file__).resolve().parent / "assets" / "jingle_bells_v2.wav"
+    WAV_PATH = Path(__file__).resolve().parent / "assets" / "jingle_bells_v3.wav"
+
+    @classmethod
+    def setUpClass(cls):
+        # Rendered once for the whole class: the self-check tests below
+        # (lead pitch/harmonic purity, bass chord tones, sleigh-bell
+        # noise character) all analyze these same three *separate*,
+        # unmixed voice buffers -- not the final mixed-down WAV -- so
+        # that, say, a bass pluck's own energy under a melody note
+        # can't masquerade as a spurious partial in the lead's own
+        # spectrum. Each buffer is still the real output of this
+        # project's actual synthesis functions (_synthesize_bell() /
+        # _synthesize_bass_pluck() / _synthesize_sleigh_hit()), just
+        # captured before they're added together for playback.
+        cls.lead, cls.bass, cls.sleigh, cls.total_seconds, cls.events = (
+            jingle_bells._render_voices()
+        )
 
     @staticmethod
     def _iframe_srcdoc(at):
@@ -830,16 +983,159 @@ class HolidayMusicTests(unittest.TestCase):
         self.assertIn("addEventListener", srcdoc)
 
     def test_wav_file_is_valid_and_within_spec(self):
+        # Check (e): file-level properties, read from the actual file on
+        # disk (not from the in-memory voice buffers used elsewhere in
+        # this class), since this is specifically about what ships.
         self.assertTrue(self.WAV_PATH.is_file(), f"{self.WAV_PATH} does not exist")
         with wave.open(str(self.WAV_PATH), "rb") as wav_file:
             self.assertEqual(wav_file.getnchannels(), 1, "must be mono")
             self.assertEqual(wav_file.getsampwidth(), 2, "must be 16-bit")
             self.assertEqual(wav_file.getframerate(), 32000, "must be 32000 Hz")
-            duration_seconds = wav_file.getnframes() / wav_file.getframerate()
+            n_frames = wav_file.getnframes()
+            frame_rate = wav_file.getframerate()
+            raw = wav_file.readframes(n_frames)
+        duration_seconds = n_frames / frame_rate
         self.assertGreaterEqual(duration_seconds, 30)
         self.assertLessEqual(duration_seconds, 45)
         size_bytes = self.WAV_PATH.stat().st_size
         self.assertLess(size_bytes, 3 * 1024 * 1024)
+
+        samples = struct.unpack(f"<{n_frames}h", raw)
+        peak = max(abs(s) for s in samples)
+        self.assertLessEqual(peak / 32767.0, 0.30 + 1e-6, "peak must be at most 0.30")
+        last_second = samples[-frame_rate:]
+        self.assertTrue(all(s == 0 for s in last_second), "final second must be silent")
+
+    def test_melody_readback_and_transposition(self):
+        # Check (e)'s melody/transposition half: re-read the notes from
+        # the generator rather than re-typing the expected melody blind.
+        notes = jingle_bells._verify_chorus()
+        expected = [
+            ("E", "q"), ("E", "q"), ("E", "h"),
+            ("E", "q"), ("E", "q"), ("E", "h"),
+            ("E", "q"), ("G", "q"), ("C", "dq"), ("D", "e"),
+            ("E", "w"),
+            ("F", "q"), ("F", "q"), ("F", "dq"), ("F", "e"),
+            ("F", "q"), ("E", "q"), ("E", "q"), ("E", "e"), ("E", "e"),
+            ("E", "q"), ("D", "q"), ("D", "q"), ("E", "q"),
+            ("D", "h"), ("G", "h"),
+        ]
+        self.assertEqual(len(notes), 26)
+        self.assertEqual(notes, expected)
+
+        base_freq = jingle_bells._freq(jingle_bells.LETTER_SEMITONES["E"])
+        transposed_freq = jingle_bells._freq(
+            jingle_bells.LETTER_SEMITONES["E"] + jingle_bells.WHOLE_STEP_SEMITONES
+        )
+        ratio = transposed_freq / base_freq
+        self.assertAlmostEqual(ratio, 2.0 ** (2.0 / 12.0), places=9)
+
+    def test_lead_notes_are_in_tune_within_10_cents(self):
+        # Check (a): for every lead-note onset, the strongest peak in
+        # 250-1500 Hz must be within 10 cents of the note's expected
+        # frequency. All of this piece's lead frequencies (melody,
+        # flourish, chime, in both the C and D passes) fall well inside
+        # that range, so a single range covers every note.
+        worst_cents = 0.0
+        for ev in self.events["lead"]:
+            segment = _extract(
+                self.lead,
+                ev["start_seconds"] + JINGLE_BELLS_ANALYSIS_SKIP_SECONDS,
+                JINGLE_BELLS_ANALYSIS_WINDOW_SECONDS,
+                jingle_bells.SAMPLE_RATE,
+            )
+            freqs, mags = _magnitude_spectrum(
+                segment, jingle_bells.SAMPLE_RATE, JINGLE_BELLS_ANALYSIS_FFT_SIZE
+            )
+            peak = _strongest_peak(freqs, mags, 250, 1500)
+            self.assertIsNotNone(peak, f"no spectral peak found for {ev}")
+            peak_freq, _peak_mag = peak
+            cents_error = abs(_cents(peak_freq, ev["freq_hz"]))
+            worst_cents = max(worst_cents, cents_error)
+            self.assertLessEqual(
+                cents_error, 10.0,
+                f"{ev['pass_name']} bar={ev['bar_index']} letter={ev['letter']} "
+                f"expected {ev['freq_hz']:.2f} Hz, measured {peak_freq:.2f} Hz "
+                f"({cents_error:.2f} cents off)",
+            )
+        self._worst_lead_cents_error = worst_cents
+
+    def test_lead_notes_have_only_harmonic_partials(self):
+        # Check (b) -- this is what would have caught v2's inharmonic
+        # bell: for every lead note, any spectral peak above 0.1x the
+        # fundamental's own amplitude, between 250 and 3000 Hz, must be
+        # within 2% of SOME integer multiple of that fundamental.
+        spurious_found = []
+        for ev in self.events["lead"]:
+            segment = _extract(
+                self.lead,
+                ev["start_seconds"] + JINGLE_BELLS_ANALYSIS_SKIP_SECONDS,
+                JINGLE_BELLS_ANALYSIS_WINDOW_SECONDS,
+                jingle_bells.SAMPLE_RATE,
+            )
+            freqs, mags = _magnitude_spectrum(
+                segment, jingle_bells.SAMPLE_RATE, JINGLE_BELLS_ANALYSIS_FFT_SIZE
+            )
+            peak = _strongest_peak(freqs, mags, 250, 1500)
+            self.assertIsNotNone(peak, f"no spectral peak found for {ev}")
+            peak_freq, peak_mag = peak
+            max_n = int(3000 / peak_freq) + 2
+            for other_freq, other_mag in _peaks_above(freqs, mags, 250, 3000, 0.1 * peak_mag):
+                is_harmonic = any(
+                    abs(other_freq - n * peak_freq) / (n * peak_freq) < 0.02
+                    for n in range(1, max_n)
+                )
+                if not is_harmonic:
+                    spurious_found.append((ev, other_freq, other_mag / peak_mag))
+        self.assertEqual(
+            spurious_found, [],
+            f"non-harmonic spectral peak(s) found: {spurious_found}",
+        )
+
+    def test_bass_follows_the_chord_of_each_bar(self):
+        # Check (c): every bass pluck's measured pitch must match its
+        # bar's chord (root on beats 1/3, fifth on 2/4), including the
+        # D-major pass's +2-semitone shift -- CHORD_PER_BAR plus
+        # LETTER_SEMITONES/FIFTH_SEMITONES in tools/generate_jingle_bells.py
+        # is the "table above" this checks against, not a separate copy
+        # of expected numbers kept here.
+        self.assertEqual(len(self.events["bass"]), 8 * 4 * 2)  # 8 bars x 4 beats x 2 passes
+        mismatches = []
+        for ev in self.events["bass"]:
+            segment = _extract(
+                self.bass,
+                ev["start_seconds"] + JINGLE_BELLS_ANALYSIS_SKIP_SECONDS,
+                JINGLE_BELLS_BASS_WINDOW_SECONDS,
+                jingle_bells.SAMPLE_RATE,
+            )
+            freqs, mags = _magnitude_spectrum(
+                segment, jingle_bells.SAMPLE_RATE, JINGLE_BELLS_ANALYSIS_FFT_SIZE
+            )
+            peak = _strongest_peak(freqs, mags, 80, 400)
+            if peak is None:
+                mismatches.append((ev, None))
+                continue
+            peak_freq, _peak_mag = peak
+            if abs(_cents(peak_freq, ev["freq_hz"])) > 10.0:
+                mismatches.append((ev, peak_freq))
+        self.assertEqual(mismatches, [], f"bass pitch mismatches: {mismatches}")
+
+    def test_sleigh_bell_intro_is_noise_like_not_tonal(self):
+        # Check (d): the 2-bar sleigh-only intro must have no strong
+        # narrow tonal peak -- measured as spectral flatness (1.0 =
+        # perfectly flat/white, near 0 = dominated by one or a few tones).
+        # A real sine tone through the same measurement scores roughly
+        # 1e-3 or lower; this threshold sits well above that and well
+        # below genuine broadband noise, which is comfortably above 0.3
+        # in practice for this filter.
+        intro = self.events["intro"][0]
+        segment = self.sleigh[
+            round(intro["start_seconds"] * jingle_bells.SAMPLE_RATE):
+            round(intro["end_seconds"] * jingle_bells.SAMPLE_RATE)
+        ]
+        flatness = _spectral_flatness(segment, jingle_bells.SAMPLE_RATE)
+        self._intro_spectral_flatness = flatness
+        self.assertGreater(flatness, 0.15, f"intro sounds tonal, not noise-like (flatness={flatness:.4f})")
 
 
 if __name__ == "__main__":

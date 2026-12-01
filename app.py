@@ -657,7 +657,7 @@ HOLIDAY_THEME_END = (1, 2)
 # synthesized by tools/generate_jingle_bells.py -- see that script for
 # the public-domain-composition/no-third-party-audio note.
 HOLIDAY_MUSIC_ENABLED = True
-HOLIDAY_MUSIC_PATH = Path(__file__).parent / "assets" / "jingle_bells_v2.wav"
+HOLIDAY_MUSIC_PATH = Path(__file__).parent / "assets" / "jingle_bells_v3.wav"
 
 # Jeppesen ForeFlight brand: dark teal-to-navy gradient + logo, matching
 # the splash-screen colors provided. Base64-embedded so no separate
